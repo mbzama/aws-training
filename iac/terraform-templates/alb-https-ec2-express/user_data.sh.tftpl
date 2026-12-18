@@ -1,0 +1,76 @@
+#!/bin/bash
+# Provisions the Express HTTPS API on Amazon Linux 2023.
+# Logs land in /var/log/cloud-init-output.log.
+set -euxo pipefail
+
+APP_DIR=/opt/express-api
+TLS_DIR=/etc/express-api/tls
+APP_USER=expressapi
+
+dnf update -y
+dnf install -y openssl
+
+# AL2023 package names vary by AMI vintage, and npm ships as a versioned
+# subpackage (nodejs22-npm). Take the newest Node that installs cleanly.
+for pkg in nodejs22 nodejs20 nodejs; do
+  if dnf install -y "$pkg" "$pkg-npm" || dnf install -y "$pkg" npm; then
+    break
+  fi
+done
+command -v node
+command -v npm
+
+install -d -m 755 "$APP_DIR"
+install -d -m 750 "$TLS_DIR"
+
+# Self-signed cert for the ALB -> EC2 hop. The ALB encrypts to the target but
+# does not validate the target's certificate, so this needs no real CA.
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout "$TLS_DIR/server.key" \
+  -out "$TLS_DIR/server.crt" \
+  -days 825 \
+  -subj "/CN=${tls_common_name}/O=AWS Training" \
+  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+
+cat > "$APP_DIR/package.json" <<'PACKAGE_JSON_EOF'
+${package_json}
+PACKAGE_JSON_EOF
+
+cat > "$APP_DIR/server.js" <<'SERVER_JS_EOF'
+${server_js}
+SERVER_JS_EOF
+
+cd "$APP_DIR"
+npm install --omit=dev --no-audit --no-fund
+
+id -u "$APP_USER" >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin "$APP_USER"
+chown -R "$APP_USER:$APP_USER" "$APP_DIR" "$TLS_DIR"
+chmod 600 "$TLS_DIR/server.key"
+
+cat > /etc/systemd/system/express-api.service <<UNIT_EOF
+[Unit]
+Description=Express HTTPS API (port ${app_port})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$APP_USER
+WorkingDirectory=$APP_DIR
+Environment=NODE_ENV=production
+Environment=PORT=${app_port}
+Environment=TLS_KEY_PATH=$TLS_DIR/server.key
+Environment=TLS_CERT_PATH=$TLS_DIR/server.crt
+ExecStart=/usr/bin/env node $APP_DIR/server.js
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+UNIT_EOF
+
+systemctl daemon-reload
+systemctl enable --now express-api
+systemctl is-active express-api
